@@ -262,7 +262,7 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
         os.path.join(root, "src/hbbs_http/http_client.rs"),
         [
             (
-                "macro_rules! configure_http_client! {",
+                "macro_rules! configure_http_client {",
                 '''struct Ip4pDnsResolver;
 
 impl reqwest::dns::Resolve for Ip4pDnsResolver {
@@ -279,7 +279,7 @@ impl reqwest::dns::Resolve for Ip4pDnsResolver {
     }
 }
 
-macro_rules! configure_http_client! {''',
+macro_rules! configure_http_client {''',
             ),
             (
                 "        let mut builder = $builder.no_proxy();",
