@@ -1,0 +1,266 @@
+diff --git a/src/common.rs b/src/common.rs
+index 12916ab..87e3bfc 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1301,9 +1301,22 @@ fn get_api_server_(api: String, custom: String) -> String {
+         }
+     }
+     if !api.is_empty() {
++        if let Some(rest) = api
++            .strip_prefix("ip4ps://")
++            .or_else(|| api.strip_prefix("IP4PS://"))
++        {
++            return format!("https://{rest}");
++        }
++        if let Some(rest) = api
++            .strip_prefix("ip4p://")
++            .or_else(|| api.strip_prefix("IP4P://"))
++        {
++            return format!("http://{rest}");
++        }
+         return api.to_owned();
+     }
+     let s0 = get_custom_rendezvous_server(custom);
++    let s0 = hbb_common::socket_client::strip_ip4p_scheme(&s0).to_string();
+     if !s0.is_empty() {
+         let s = crate::increase_port(&s0, -2);
+         if s == s0 {
+diff --git a/src/hbbs_http/http_client.rs b/src/hbbs_http/http_client.rs
+index 4e34054..f4d5f33 100644
+--- a/src/hbbs_http/http_client.rs
++++ b/src/hbbs_http/http_client.rs
+@@ -12,11 +12,27 @@ use hbb_common::{
+ };
+ use reqwest::{blocking::Client as SyncClient, Client as AsyncClient};
+ 
++struct Ip4pDnsResolver;
++
++impl reqwest::dns::Resolve for Ip4pDnsResolver {
++    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
++        let host = name.as_str().to_owned();
++        Box::pin(async move {
++            let addrs = hbb_common::tokio::net::lookup_host((host.as_str(), 0)).await?;
++            let mapped: Vec<std::net::SocketAddr> = addrs
++                .map(hbb_common::socket_client::decode_ip4p)
++                .collect();
++            let iter: reqwest::dns::Addrs = Box::new(mapped.into_iter());
++            Ok(iter)
++        })
++    }
++}
++
+ macro_rules! configure_http_client {
+     ($builder:expr, $tls_type:expr, $danger_accept_invalid_cert:expr, $Client: ty) => {{
+         // https://github.com/rustdesk/rustdesk/issues/11569
+         // https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.no_proxy
+-        let mut builder = $builder.no_proxy();
++        let mut builder = $builder.no_proxy().dns_resolver(std::sync::Arc::new(Ip4pDnsResolver));
+ 
+         match $tls_type {
+             TlsType::Plain => {}
+diff --git a/libs/hbb_common/src/config.rs b/libs/hbb_common/src/config.rs
+index 9ee5cac..87934f4 100644
+--- a/libs/hbb_common/src/config.rs
++++ b/libs/hbb_common/src/config.rs
+@@ -1063,9 +1063,8 @@ impl Config {
+                 .next()
+                 .unwrap_or_default();
+         }
+-        if !rendezvous_server.contains(':') {
+-            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
+-        }
++        rendezvous_server =
++            crate::socket_client::check_port(rendezvous_server, RENDEZVOUS_PORT);
+         rendezvous_server
+     }
+ 
+diff --git a/libs/hbb_common/src/socket_client.rs b/libs/hbb_common/src/socket_client.rs
+index 096a2e5..f03c351 100644
+--- a/libs/hbb_common/src/socket_client.rs
++++ b/libs/hbb_common/src/socket_client.rs
+@@ -12,9 +12,36 @@ use std::{net::SocketAddr, sync::Arc};
+ use tokio::net::{ToSocketAddrs, UdpSocket};
+ use tokio_socks::{IntoTargetAddr, TargetAddr};
+ 
++#[inline]
++pub fn strip_ip4p_scheme(host: &str) -> &str {
++    host.strip_prefix("ip4p://")
++        .or_else(|| host.strip_prefix("IP4P://"))
++        .unwrap_or(host)
++}
++
++#[inline]
++pub fn decode_ip4p(addr: SocketAddr) -> SocketAddr {
++    if let SocketAddr::V6(v6) = addr {
++        let s = v6.ip().segments();
++        // IP4P: 2001:0000:0000:0000:0000:<port>:<ipv4_hi>:<ipv4_lo>
++        if s[0] == 0x2001 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] != 0 {
++            let port = s[5];
++            let ipv4 = std::net::Ipv4Addr::new(
++                (s[6] >> 8) as u8,
++                (s[6] & 0xff) as u8,
++                (s[7] >> 8) as u8,
++                (s[7] & 0xff) as u8,
++            );
++            return SocketAddr::V4(std::net::SocketAddrV4::new(ipv4, port));
++        }
++    }
++    addr
++}
++
+ #[inline]
+ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
+     let host = host.to_string();
++    let host = strip_ip4p_scheme(&host).to_string();
+     if crate::is_ipv6_str(&host) {
+         if host.starts_with('[') {
+             return host;
+@@ -30,6 +57,7 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
+ #[inline]
+ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
+     let host = host.to_string();
++    let host = strip_ip4p_scheme(&host).to_string();
+     if crate::is_ipv6_str(&host) {
+         if host.starts_with('[') {
+             let tmp: Vec<&str> = host.split("]:").collect();
+@@ -54,6 +82,7 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
+ 
+ pub fn split_host_port<T: std::string::ToString>(host: T) -> Option<(String, i32)> {
+     let host = host.to_string();
++    let host = strip_ip4p_scheme(&host).to_string();
+     if crate::is_ipv6_str(&host) {
+         if host.starts_with('[') {
+             let tmp: Vec<&str> = host.split("]:").collect();
+@@ -143,6 +172,17 @@ pub async fn connect_tcp<
+             websocket::WsFramedStream::new(target_str, None, ms_timeout).await?,
+         ));
+     }
++    if let Some(stripped) = target_str
++        .strip_prefix("ip4p://")
++        .or_else(|| target_str.strip_prefix("IP4P://"))
++    {
++        return connect_tcp_local(
++            check_port(stripped, crate::config::RENDEZVOUS_PORT),
++            None,
++            ms_timeout,
++        )
++        .await;
++    }
+     connect_tcp_local(target, None, ms_timeout).await
+ }
+ 
+@@ -162,9 +202,10 @@ pub async fn connect_tcp_local<
+     }
+ 
+     if let Some(target_addr) = target.resolve() {
++        let target_addr = decode_ip4p(*target_addr);
+         if let Some(local_addr) = local {
+             if local_addr.is_ipv6() && target_addr.is_ipv4() {
+-                let resolved_target = query_nip_io(target_addr).await?;
++                let resolved_target = query_nip_io(&target_addr).await?;
+                 return Ok(Stream::Tcp(
+                     FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
+                 ));
+@@ -207,19 +248,27 @@ pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
+ /// synthesized IPv6 leads on a v6-only host. Preferred, not proven reachable: what `test_target`
+ /// falls back to, and what the controller's NAT test takes as is to spare itself the proof.
+ async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
+-    tokio::net::lookup_host(target)
++    let target_clean = check_port(target, crate::config::RENDEZVOUS_PORT);
++    let addr = tokio::net::lookup_host(&target_clean)
+         .await?
+         .next()
+-        .context(format!("Failed to look up host for {target}"))
++        .context(format!("Failed to look up host for {target}"))?;
++    Ok(decode_ip4p(addr))
+ }
+ 
+ /// The address of `target` a TCP connection reaches, the resolver's candidates tried in order until
+ /// one answers: an AAAA the server refuses is passed over for its A record, which the order alone
+ /// would not do. For the rendezvous registration and the punch reply, which live on what it picks.
+ async fn test_target(target: &str) -> ResultType<SocketAddr> {
+-    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
+-        if let Ok(addr) = s.peer_addr() {
+-            return Ok(addr);
++    let target_clean = check_port(target, crate::config::RENDEZVOUS_PORT);
++    if let Ok(addrs) = tokio::net::lookup_host(&target_clean).await {
++        for raw_addr in addrs {
++            let addr = decode_ip4p(raw_addr);
++            if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(addr)).await {
++                if let Ok(peer) = s.peer_addr() {
++                    return Ok(peer);
++                }
++            }
+         }
+     }
+     resolve_target(target).await
+diff --git a/libs/hbb_common/src/tcp.rs b/libs/hbb_common/src/tcp.rs
+index 25ed666..3af8a58 100644
+--- a/libs/hbb_common/src/tcp.rs
++++ b/libs/hbb_common/src/tcp.rs
+@@ -123,6 +123,7 @@ impl FramedStream {
+     ) -> ResultType<Self> {
+         let mut last_error = None;
+         for remote_addr in lookup_host(&remote_addr).await? {
++            let remote_addr = crate::socket_client::decode_ip4p(remote_addr);
+             let local = if let Some(addr) = local_addr {
+                 addr
+             } else {
+diff --git a/libs/hbb_common/src/websocket.rs b/libs/hbb_common/src/websocket.rs
+index 02f0b12..a796545 100644
+--- a/libs/hbb_common/src/websocket.rs
++++ b/libs/hbb_common/src/websocket.rs
+@@ -200,13 +200,46 @@ impl WsFramedStream {
+             .await??
+             .map(Either::Right)
+         } else {
+-            let disable_nagle = false;
+-            timeout(
+-                Duration::from_millis(ms_timeout),
+-                connect_async_tls_with_config(request, ws_config, disable_nagle, connector),
+-            )
+-            .await?
+-            .map(|(stream, _)| Either::Left(stream))
++            let host = request.uri().host().ok_or_else(|| {
++                Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL: no host")
++            })?;
++            let port = request
++                .uri()
++                .port_u16()
++                .or_else(|| match request.uri().scheme_str() {
++                    Some("wss") => Some(443),
++                    Some("ws") => Some(80),
++                    _ => None,
++                })
++                .ok_or_else(|| {
++                    Error::new(ErrorKind::InvalidInput, "Invalid WebSocket URL scheme")
++                })?;
++            let target = format!("{host}:{port}");
++            timeout(Duration::from_millis(ms_timeout), async {
++                let mut tcp_stream = None;
++                let mut last_err = None;
++                for raw_addr in tokio::net::lookup_host(&target).await? {
++                    let addr = crate::socket_client::decode_ip4p(raw_addr);
++                    match TcpStream::connect(addr).await {
++                        Ok(s) => {
++                            tcp_stream = Some(s);
++                            break;
++                        }
++                        Err(e) => last_err = Some(e),
++                    }
++                }
++                let tcp_stream = tcp_stream.ok_or_else(|| {
++                    last_err.unwrap_or_else(|| {
++                        Error::new(ErrorKind::NotFound, format!("Failed to resolve {target}"))
++                    })
++                })?;
++                Ok::<_, anyhow::Error>(
++                    client_async_tls_with_config(request, tcp_stream, ws_config, connector)
++                        .await
++                        .map(|(stream, _)| Either::Left(stream)),
++                )
++            })
++            .await??
+         };
+         match result {
+             Ok(stream) => {
