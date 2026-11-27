@@ -26,10 +26,10 @@ index 12916ab..87e3bfc 100644
          let s = crate::increase_port(&s0, -2);
          if s == s0 {
 diff --git a/src/hbbs_http/http_client.rs b/src/hbbs_http/http_client.rs
-index 4e34054..f4d5f33 100644
+index 4e34054..6f9a1ed 100644
 --- a/src/hbbs_http/http_client.rs
 +++ b/src/hbbs_http/http_client.rs
-@@ -12,11 +12,27 @@ use hbb_common::{
+@@ -12,11 +12,36 @@ use hbb_common::{
  };
  use reqwest::{blocking::Client as SyncClient, Client as AsyncClient};
  
@@ -39,10 +39,19 @@ index 4e34054..f4d5f33 100644
 +    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
 +        let host = name.as_str().to_owned();
 +        Box::pin(async move {
-+            let addrs = hbb_common::tokio::net::lookup_host((host.as_str(), 0)).await?;
-+            let mapped: Vec<std::net::SocketAddr> = addrs
-+                .map(hbb_common::socket_client::decode_ip4p)
-+                .collect();
++            let mapped: Vec<std::net::SocketAddr> =
++                match hbb_common::tokio::net::lookup_host((host.as_str(), 0)).await {
++                    Ok(addrs) => addrs
++                        .map(hbb_common::socket_client::decode_ip4p)
++                        .collect(),
++                    Err(err) => {
++                        let ip4p = hbb_common::socket_client::query_ip4p_dns(&host).await;
++                        if ip4p.is_empty() {
++                            return Err(err.into());
++                        }
++                        ip4p
++                    }
++                };
 +            let iter: reqwest::dns::Addrs = Box::new(mapped.into_iter());
 +            Ok(iter)
 +        })
@@ -75,10 +84,10 @@ index 9ee5cac..87934f4 100644
      }
  
 diff --git a/libs/hbb_common/src/socket_client.rs b/libs/hbb_common/src/socket_client.rs
-index 096a2e5..f03c351 100644
+index 096a2e5..e2a7a58 100644
 --- a/libs/hbb_common/src/socket_client.rs
 +++ b/libs/hbb_common/src/socket_client.rs
-@@ -12,9 +12,36 @@ use std::{net::SocketAddr, sync::Arc};
+@@ -12,9 +12,253 @@ use std::{net::SocketAddr, sync::Arc};
  use tokio::net::{ToSocketAddrs, UdpSocket};
  use tokio_socks::{IntoTargetAddr, TargetAddr};
  
@@ -108,6 +117,223 @@ index 096a2e5..f03c351 100644
 +    addr
 +}
 +
++const IP4P_DNS_SERVERS: &[&str] = &[
++    "223.5.5.5:53",
++    "119.29.29.29:53",
++    "1.1.1.1:53",
++    "8.8.8.8:53",
++];
++
++#[inline]
++fn extract_host_only(target: &str) -> &str {
++    let s = strip_ip4p_scheme(target).trim();
++    if let Some(rest) = s.strip_prefix('[') {
++        if let Some(end) = rest.find(']') {
++            return &rest[..end];
++        }
++    }
++    if let Some((h, _p)) = s.rsplit_once(':') {
++        if !h.contains(':') {
++            return h;
++        }
++    }
++    s
++}
++
++fn build_aaaa_query(domain: &str, tx_id: u16) -> Option<Vec<u8>> {
++    let domain = domain.trim_end_matches('.');
++    if domain.is_empty() || domain.len() > 253 {
++        return None;
++    }
++    let mut buf = Vec::with_capacity(64);
++    buf.extend_from_slice(&tx_id.to_be_bytes());
++    buf.extend_from_slice(&[0x01, 0x00]); // standard query, RD=1
++    buf.extend_from_slice(&[0x00, 0x01]); // QDCOUNT=1
++    buf.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
++    for label in domain.split('.') {
++        if label.is_empty() || label.len() > 63 {
++            return None;
++        }
++        buf.push(label.len() as u8);
++        buf.extend_from_slice(label.as_bytes());
++    }
++    buf.push(0);
++    buf.extend_from_slice(&[0x00, 0x1c]); // QTYPE=AAAA (28)
++    buf.extend_from_slice(&[0x00, 0x01]); // QCLASS=IN (1)
++    Some(buf)
++}
++
++fn parse_aaaa_response(resp: &[u8], tx_id: u16) -> Vec<SocketAddr> {
++    let mut out = Vec::new();
++    if resp.len() < 12 || u16::from_be_bytes([resp[0], resp[1]]) != tx_id {
++        return out;
++    }
++    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
++    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
++
++    fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
++        let mut jumps = 0;
++        while pos < buf.len() {
++            let len = buf[pos];
++            if len == 0 {
++                return Some(pos + 1);
++            }
++            if (len & 0xC0) == 0xC0 {
++                return if pos + 2 <= buf.len() {
++                    Some(pos + 2)
++                } else {
++                    None
++                };
++            }
++            pos += 1 + (len as usize);
++            jumps += 1;
++            if jumps > 128 {
++                return None;
++            }
++        }
++        None
++    }
++
++    let mut pos = 12;
++    for _ in 0..qdcount {
++        pos = match skip_name(resp, pos) {
++            Some(p) if p + 4 <= resp.len() => p + 4,
++            _ => return out,
++        };
++    }
++    for _ in 0..ancount {
++        pos = match skip_name(resp, pos) {
++            Some(p) if p + 10 <= resp.len() => p,
++            _ => break,
++        };
++        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
++        let rclass = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
++        let rdlength = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
++        pos += 10;
++        if pos + rdlength > resp.len() {
++            break;
++        }
++        if rtype == 28 && rclass == 1 && rdlength == 16 {
++            let mut octets = [0u8; 16];
++            octets.copy_from_slice(&resp[pos..pos + 16]);
++            let v6 = std::net::Ipv6Addr::from(octets);
++            let decoded = decode_ip4p(SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, 0)));
++            if decoded.is_ipv4() {
++                out.push(decoded);
++            }
++        }
++        pos += rdlength;
++    }
++    out
++}
++
++pub fn query_ip4p_dns_sync(target: &str) -> Vec<SocketAddr> {
++    let host = extract_host_only(target);
++    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
++        let decoded = decode_ip4p(SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, 0)));
++        if decoded.is_ipv4() {
++            return vec![decoded];
++        }
++        return Vec::new();
++    }
++    if host.parse::<std::net::Ipv4Addr>().is_ok() {
++        return Vec::new();
++    }
++    let tx_id: u16 = 0x4950;
++    let Some(query) = build_aaaa_query(host, tx_id) else {
++        return Vec::new();
++    };
++    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
++        return Vec::new();
++    };
++    let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1200)));
++    let _ = sock.set_write_timeout(Some(std::time::Duration::from_millis(1200)));
++    let mut buf = [0u8; 512];
++    for dns in IP4P_DNS_SERVERS {
++        if sock.send_to(&query, dns).is_ok() {
++            if let Ok((n, _)) = sock.recv_from(&mut buf) {
++                let addrs = parse_aaaa_response(&buf[..n], tx_id);
++                if !addrs.is_empty() {
++                    return addrs;
++                }
++            }
++        }
++    }
++    Vec::new()
++}
++
++pub async fn query_ip4p_dns(target: &str) -> Vec<SocketAddr> {
++    let host = extract_host_only(target);
++    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
++        let decoded = decode_ip4p(SocketAddr::V6(std::net::SocketAddrV6::new(v6, 0, 0, 0)));
++        if decoded.is_ipv4() {
++            return vec![decoded];
++        }
++        return Vec::new();
++    }
++    if host.parse::<std::net::Ipv4Addr>().is_ok() {
++        return Vec::new();
++    }
++    let tx_id: u16 = 0x4950;
++    let Some(query) = build_aaaa_query(host, tx_id) else {
++        return Vec::new();
++    };
++    let Ok(sock) = UdpSocket::bind("0.0.0.0:0").await else {
++        return Vec::new();
++    };
++    let mut buf = [0u8; 512];
++    for dns in IP4P_DNS_SERVERS {
++        if sock.send_to(&query, dns).await.is_ok() {
++            if let Ok(Ok((n, _))) = super::timeout(1200, sock.recv_from(&mut buf)).await {
++                let addrs = parse_aaaa_response(&buf[..n], tx_id);
++                if !addrs.is_empty() {
++                    return addrs;
++                }
++            }
++        }
++    }
++    Vec::new()
++}
++
++pub async fn lookup_host_ip4p(target: &str) -> ResultType<Vec<SocketAddr>> {
++    let explicit_ip4p = target.starts_with("ip4p://") || target.starts_with("IP4P://");
++    let clean = check_port(target, crate::config::RENDEZVOUS_PORT);
++
++    if explicit_ip4p {
++        let ip4p_addrs = query_ip4p_dns(&clean).await;
++        if !ip4p_addrs.is_empty() {
++            return Ok(ip4p_addrs);
++        }
++    }
++
++    match tokio::net::lookup_host(&clean).await {
++        Ok(addrs) => {
++            let mapped: Vec<SocketAddr> = addrs.map(decode_ip4p).collect();
++            if !mapped.is_empty() {
++                return Ok(mapped);
++            }
++        }
++        Err(err) => {
++            if !explicit_ip4p {
++                let ip4p_addrs = query_ip4p_dns(&clean).await;
++                if !ip4p_addrs.is_empty() {
++                    return Ok(ip4p_addrs);
++                }
++            }
++            return Err(err.into());
++        }
++    }
++
++    if !explicit_ip4p {
++        let ip4p_addrs = query_ip4p_dns(&clean).await;
++        if !ip4p_addrs.is_empty() {
++            return Ok(ip4p_addrs);
++        }
++    }
++
++    anyhow::bail!("Failed to look up host for {target}")
++}
++
  #[inline]
  pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
      let host = host.to_string();
@@ -115,7 +341,7 @@ index 096a2e5..f03c351 100644
      if crate::is_ipv6_str(&host) {
          if host.starts_with('[') {
              return host;
-@@ -30,6 +57,7 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
+@@ -30,6 +274,7 @@ pub fn check_port<T: std::string::ToString>(host: T, port: i32) -> String {
  #[inline]
  pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
      let host = host.to_string();
@@ -123,7 +349,7 @@ index 096a2e5..f03c351 100644
      if crate::is_ipv6_str(&host) {
          if host.starts_with('[') {
              let tmp: Vec<&str> = host.split("]:").collect();
-@@ -54,6 +82,7 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
+@@ -54,6 +299,7 @@ pub fn increase_port<T: std::string::ToString>(host: T, offset: i32) -> String {
  
  pub fn split_host_port<T: std::string::ToString>(host: T) -> Option<(String, i32)> {
      let host = host.to_string();
@@ -131,7 +357,32 @@ index 096a2e5..f03c351 100644
      if crate::is_ipv6_str(&host) {
          if host.starts_with('[') {
              let tmp: Vec<&str> = host.split("]:").collect();
-@@ -143,6 +172,17 @@ pub async fn connect_tcp<
+@@ -77,14 +323,23 @@ pub fn split_host_port<T: std::string::ToString>(host: T) -> Option<(String, i32
+ }
+ 
+ pub fn test_if_valid_server(host: &str, test_with_proxy: bool) -> String {
++    let explicit_ip4p = host.starts_with("ip4p://") || host.starts_with("IP4P://");
+     let host = check_port(host, 0);
+     use std::net::ToSocketAddrs;
+ 
+     if test_with_proxy && NetworkType::ProxySocks == Config::get_network_type() {
+         test_if_valid_server_for_proxy_(&host)
+     } else {
++        if explicit_ip4p && !query_ip4p_dns_sync(&host).is_empty() {
++            return "".to_owned();
++        }
+         match host.to_socket_addrs() {
+-            Err(err) => err.to_string(),
++            Err(err) => {
++                if !explicit_ip4p && !query_ip4p_dns_sync(&host).is_empty() {
++                    return "".to_owned();
++                }
++                err.to_string()
++            }
+             Ok(_) => "".to_owned(),
+         }
+     }
+@@ -143,6 +398,17 @@ pub async fn connect_tcp<
              websocket::WsFramedStream::new(target_str, None, ms_timeout).await?,
          ));
      }
@@ -149,7 +400,7 @@ index 096a2e5..f03c351 100644
      connect_tcp_local(target, None, ms_timeout).await
  }
  
-@@ -162,9 +202,10 @@ pub async fn connect_tcp_local<
+@@ -162,9 +428,10 @@ pub async fn connect_tcp_local<
      }
  
      if let Some(target_addr) = target.resolve() {
@@ -161,31 +412,26 @@ index 096a2e5..f03c351 100644
                  return Ok(Stream::Tcp(
                      FramedStream::new(resolved_target, Some(local_addr), ms_timeout).await?,
                  ));
-@@ -207,19 +248,27 @@ pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
+@@ -207,8 +474,9 @@ pub fn ipv4_to_ipv6(addr: String, ipv4: bool) -> String {
  /// synthesized IPv6 leads on a v6-only host. Preferred, not proven reachable: what `test_target`
  /// falls back to, and what the controller's NAT test takes as is to spare itself the proof.
  async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
 -    tokio::net::lookup_host(target)
-+    let target_clean = check_port(target, crate::config::RENDEZVOUS_PORT);
-+    let addr = tokio::net::lookup_host(&target_clean)
++    lookup_host_ip4p(target)
          .await?
++        .into_iter()
          .next()
--        .context(format!("Failed to look up host for {target}"))
-+        .context(format!("Failed to look up host for {target}"))?;
-+    Ok(decode_ip4p(addr))
+         .context(format!("Failed to look up host for {target}"))
  }
- 
- /// The address of `target` a TCP connection reaches, the resolver's candidates tried in order until
+@@ -217,9 +485,13 @@ async fn resolve_target(target: &str) -> ResultType<SocketAddr> {
  /// one answers: an AAAA the server refuses is passed over for its A record, which the order alone
  /// would not do. For the rendezvous registration and the punch reply, which live on what it picks.
  async fn test_target(target: &str) -> ResultType<SocketAddr> {
 -    if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(target)).await {
 -        if let Ok(addr) = s.peer_addr() {
 -            return Ok(addr);
-+    let target_clean = check_port(target, crate::config::RENDEZVOUS_PORT);
-+    if let Ok(addrs) = tokio::net::lookup_host(&target_clean).await {
-+        for raw_addr in addrs {
-+            let addr = decode_ip4p(raw_addr);
++    if let Ok(addrs) = lookup_host_ip4p(target).await {
++        for addr in addrs {
 +            if let Ok(Ok(s)) = super::timeout(1000, tokio::net::TcpStream::connect(addr)).await {
 +                if let Ok(peer) = s.peer_addr() {
 +                    return Ok(peer);
@@ -195,22 +441,34 @@ index 096a2e5..f03c351 100644
      }
      resolve_target(target).await
 diff --git a/libs/hbb_common/src/tcp.rs b/libs/hbb_common/src/tcp.rs
-index 25ed666..3af8a58 100644
+index 25ed666..5781fac 100644
 --- a/libs/hbb_common/src/tcp.rs
 +++ b/libs/hbb_common/src/tcp.rs
-@@ -123,6 +123,7 @@ impl FramedStream {
+@@ -122,7 +122,18 @@ impl FramedStream {
+         ms_timeout: u64,
      ) -> ResultType<Self> {
          let mut last_error = None;
-         for remote_addr in lookup_host(&remote_addr).await? {
-+            let remote_addr = crate::socket_client::decode_ip4p(remote_addr);
+-        for remote_addr in lookup_host(&remote_addr).await? {
++        let addrs: Vec<SocketAddr> = match lookup_host(&remote_addr).await {
++            Ok(iter) => iter.map(crate::socket_client::decode_ip4p).collect(),
++            Err(err) => {
++                let ip4p_addrs =
++                    crate::socket_client::query_ip4p_dns(&remote_addr.to_string()).await;
++                if ip4p_addrs.is_empty() {
++                    return Err(err.into());
++                }
++                ip4p_addrs
++            }
++        };
++        for remote_addr in addrs {
              let local = if let Some(addr) = local_addr {
                  addr
              } else {
 diff --git a/libs/hbb_common/src/websocket.rs b/libs/hbb_common/src/websocket.rs
-index 02f0b12..a796545 100644
+index 02f0b12..14f9670 100644
 --- a/libs/hbb_common/src/websocket.rs
 +++ b/libs/hbb_common/src/websocket.rs
-@@ -200,13 +200,46 @@ impl WsFramedStream {
+@@ -200,13 +200,45 @@ impl WsFramedStream {
              .await??
              .map(Either::Right)
          } else {
@@ -239,8 +497,7 @@ index 02f0b12..a796545 100644
 +            timeout(Duration::from_millis(ms_timeout), async {
 +                let mut tcp_stream = None;
 +                let mut last_err = None;
-+                for raw_addr in tokio::net::lookup_host(&target).await? {
-+                    let addr = crate::socket_client::decode_ip4p(raw_addr);
++                for addr in crate::socket_client::lookup_host_ip4p(&target).await? {
 +                    match TcpStream::connect(addr).await {
 +                        Ok(s) => {
 +                            tcp_stream = Some(s);
