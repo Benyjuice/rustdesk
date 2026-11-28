@@ -145,10 +145,10 @@ index 445766d..d3190f5 100644
          ("The screen sharing request timed out on the remote device", "远程设备上的屏幕共享请求超时了"),
          ("RustDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that RustDesk can use it", "RustDesk 无法访问远程设备的桌面会话，请确认桌面会话已启动并且 RustDesk 可以使用它"),
 diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
-index df9817a..224f978 100644
+index df9817a..97731cb 100644
 --- a/src/rendezvous_mediator.rs
 +++ b/src/rendezvous_mediator.rs
-@@ -41,6 +41,357 @@ type Message = RendezvousMessage;
+@@ -41,6 +41,383 @@ type Message = RendezvousMessage;
  
  const FAST_RETRY_TIMEOUT: u64 = 3_000;
  
@@ -351,9 +351,46 @@ index df9817a..224f978 100644
 +            .await;
 +    }
 +
++    const KEEPALIVE_TARGETS: &[(&str, &str)] = &[
++        ("www.baidu.com:80", "www.baidu.com"),
++        ("223.5.5.5:80", "223.5.5.5"),
++        ("119.29.29.29:80", "119.29.29.29"),
++    ];
++
++    async fn connect_keepalive(
++        local_addr: Option<SocketAddr>,
++    ) -> Option<(hbb_common::tokio::net::TcpStream, &'static str, SocketAddr)> {
++        use hbb_common::tcp::new_socket;
++        for &(target, host_header) in KEEPALIVE_TARGETS {
++            let Ok(addrs) = hbb_common::tokio::net::lookup_host(target).await else {
++                continue;
++            };
++            for remote in addrs {
++                if !remote.is_ipv4() {
++                    continue;
++                }
++                let bind_addr = local_addr.unwrap_or_else(|| {
++                    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
++                });
++                let Ok(sock) = new_socket(bind_addr, true) else {
++                    continue;
++                };
++                if let Ok(Ok(stream)) =
++                    hbb_common::timeout(3000, sock.connect(remote)).await
++                {
++                    if let Ok(bound) = stream.local_addr() {
++                        return Some((stream, host_header, bound));
++                    }
++                }
++            }
++        }
++        None
++    }
++
 +    struct NatterState {
 +        local_addr: RwLock<Option<SocketAddr>>,
 +        running: AtomicBool,
++        sig_lock: Mutex<()>,
 +    }
 +
 +    fn state() -> &'static NatterState {
@@ -361,14 +398,19 @@ index df9817a..224f978 100644
 +        STATE.get_or_init(|| NatterState {
 +            local_addr: RwLock::new(None),
 +            running: AtomicBool::new(false),
++            sig_lock: Mutex::new(()),
 +        })
++    }
++
++    pub fn sig_lock() -> &'static Mutex<()> {
++        &state().sig_lock
 +    }
 +
 +    pub fn current_local_addr() -> Option<SocketAddr> {
 +        *state().local_addr.read().unwrap()
 +    }
 +
-+    pub async fn ensure_started(host: &str) -> Option<SocketAddr> {
++    pub async fn ensure_started(_host: &str) -> Option<SocketAddr> {
 +        if !crate::get_natter_punch_enabled() {
 +            return None;
 +        }
@@ -385,32 +427,36 @@ index df9817a..224f978 100644
 +            return current_local_addr();
 +        }
 +
-+        let host_owned = host.to_owned();
-+        let initial_stream = match connect_tcp(host_owned.as_str(), CONNECT_TIMEOUT).await {
-+            Ok(s) => s,
-+            Err(err) => {
-+                log::warn!("Natter punch failed to open keep-alive to {host_owned}: {err}");
-+                state().running.store(false, Ordering::SeqCst);
-+                return None;
-+            }
++        let Some((initial_stream, initial_host, local_addr)) = connect_keepalive(None).await else {
++            log::warn!("Natter punch failed to open keep-alive connection");
++            state().running.store(false, Ordering::SeqCst);
++            return None;
 +        };
-+        let local_addr = initial_stream.local_addr();
 +        *state().local_addr.write().unwrap() = Some(local_addr);
-+        log::info!("Natter punch started on {local_addr} via ID server {host_owned}");
++        log::info!(
++            "Natter punch started on {local_addr} (keep-alive={initial_host})"
++        );
 +
 +        tokio::spawn(async move {
++            use hbb_common::tokio::io::{AsyncReadExt, AsyncWriteExt};
 +            let mut cur_local = local_addr;
-+            let mut stream_opt = Some(initial_stream);
++            let mut stream_opt = Some((initial_stream, initial_host));
 +            let mut fail_count: u32 = 0;
 +
 +            let mut upnp_gw = discover_upnp_gateway().await;
 +            let mut upnp_last_renew = Instant::now();
 +            if let Some(ref gw) = upnp_gw {
 +                upnp_add_port_mapping(gw, cur_local).await;
++            } else {
++                log::debug!("Natter UPnP gateway not found");
 +            }
 +
++            let mut drain_buf = [0u8; 512];
 +            while crate::get_natter_punch_enabled() {
-+                if let Some(mut stream) = stream_opt.take() {
++                if let Some((mut stream, host_header)) = stream_opt.take() {
++                    let req = format!(
++                        "HEAD / HTTP/1.1\r\nHost: {host_header}\r\nConnection: keep-alive\r\n\r\n"
++                    );
 +                    loop {
 +                        if !crate::get_natter_punch_enabled() {
 +                            break;
@@ -424,17 +470,14 @@ index df9817a..224f978 100644
 +                            }
 +                            upnp_last_renew = Instant::now();
 +                        }
-+                        match hbb_common::timeout(15_000, stream.next()).await {
-+                            Err(_) => {
-+                                // Still alive after 15s; keep holding the mapping open.
-+                                continue;
-+                            }
-+                            Ok(Some(Ok(_))) => continue,
-+                            Ok(_) => {
-+                                // Peer closed idle TCP connection; reconnect on same local port.
-+                                break;
-+                            }
++                        if stream.write_all(req.as_bytes()).await.is_err() {
++                            break;
 +                        }
++                        match hbb_common::timeout(3000, stream.read(&mut drain_buf)).await {
++                            Ok(Ok(0)) | Ok(Err(_)) => break,
++                            _ => {}
++                        }
++                        sleep(15.0).await;
 +                    }
 +                }
 +
@@ -442,49 +485,32 @@ index df9817a..224f978 100644
 +                    break;
 +                }
 +
-+                let target = Config::get_rendezvous_server();
-+                let reconnect_host = if target.is_empty() {
-+                    host_owned.clone()
-+                } else {
-+                    target
-+                };
-+
 +                sleep(1.0).await;
-+                match socket_client::connect_tcp_local(
-+                    reconnect_host.as_str(),
-+                    Some(cur_local),
-+                    CONNECT_TIMEOUT,
-+                )
-+                .await
-+                {
-+                    Ok(s) => {
++                match connect_keepalive(Some(cur_local)).await {
++                    Some((s, h, _)) => {
 +                        fail_count = 0;
-+                        stream_opt = Some(s);
++                        stream_opt = Some((s, h));
 +                    }
-+                    Err(err) => {
++                    None => {
 +                        fail_count += 1;
 +                        log::debug!(
-+                            "Natter keep-alive reconnect on {cur_local} failed ({fail_count}): {err}"
++                            "Natter keep-alive reconnect on {cur_local} failed ({fail_count})"
 +                        );
 +                        if fail_count >= 3 {
-+                            match connect_tcp(reconnect_host.as_str(), CONNECT_TIMEOUT).await {
-+                                Ok(s) => {
-+                                    let old_port = cur_local.port();
-+                                    cur_local = s.local_addr();
-+                                    *state().local_addr.write().unwrap() = Some(cur_local);
-+                                    log::info!("Natter punch rebound to {cur_local}");
-+                                    if let Some(ref gw) = upnp_gw {
-+                                        upnp_delete_port_mapping(gw, old_port).await;
-+                                        upnp_add_port_mapping(gw, cur_local).await;
-+                                        upnp_last_renew = Instant::now();
-+                                    }
-+                                    fail_count = 0;
-+                                    stream_opt = Some(s);
++                            if let Some((s, h, new_local)) = connect_keepalive(None).await {
++                                let old_port = cur_local.port();
++                                cur_local = new_local;
++                                *state().local_addr.write().unwrap() = Some(cur_local);
++                                log::info!("Natter punch rebound to {cur_local}");
++                                if let Some(ref gw) = upnp_gw {
++                                    upnp_delete_port_mapping(gw, old_port).await;
++                                    upnp_add_port_mapping(gw, cur_local).await;
++                                    upnp_last_renew = Instant::now();
 +                                }
-+                                Err(e) => {
-+                                    log::debug!("Natter keep-alive rebind failed: {e}");
-+                                    sleep(5.0).await;
-+                                }
++                                fail_count = 0;
++                                stream_opt = Some((s, h));
++                            } else {
++                                sleep(5.0).await;
 +                            }
 +                        }
 +                    }
@@ -506,7 +532,7 @@ index df9817a..224f978 100644
  fn connection_meta(
      control_permissions: Option<ControlPermissions>,
      controlled_context: Option<ControlledContext>,
-@@ -1140,8 +1491,10 @@ impl RendezvousMediator {
+@@ -1140,8 +1517,10 @@ impl RendezvousMediator {
          // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
          // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
          // or it could be the last and leave the punch the peer counts on with none.
@@ -519,7 +545,7 @@ index df9817a..224f978 100644
              || relay
              || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
          let punch_udp = !relay_v4 && ph.udp_port > 0;
-@@ -1184,7 +1537,11 @@ impl RendezvousMediator {
+@@ -1184,7 +1563,11 @@ impl RendezvousMediator {
                  .await;
          }
          use hbb_common::protobuf::Enum;
@@ -532,27 +558,65 @@ index df9817a..224f978 100644
          let msg_punch = PunchHoleSent {
              socket_addr: ph.socket_addr,
              id: Config::get_id(),
-@@ -1217,7 +1574,22 @@ impl RendezvousMediator {
+@@ -1216,23 +1599,46 @@ impl RendezvousMediator {
+             return Ok(());
          }
          log::debug!("Punch tcp hole to {:?}", peer_addr);
-         let mut socket = {
+-        let mut socket = {
 -            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-+            let natter_local = if natter_enabled {
-+                natter_punch::ensure_started(&self.host).await
++        let natter_local = if natter_enabled {
++            natter_punch::ensure_started(&self.host).await
++        } else {
++            None
++        };
++        let local_addr = {
++            let _sig_guard = if natter_local.is_some() {
++                Some(natter_punch::sig_lock().lock().await)
 +            } else {
 +                None
 +            };
-+            let socket = if let Some(natter_addr) = natter_local {
-+                match socket_client::connect_tcp_local(&*self.host, Some(natter_addr), CONNECT_TIMEOUT).await {
-+                    Ok(s) => s,
-+                    Err(err) => {
-+                        log::warn!("Natter punch signaling on {natter_addr} failed, falling back: {err}");
-+                        connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++            let mut socket = {
++                let socket = if let Some(natter_addr) = natter_local {
++                    match socket_client::connect_tcp_local(&*self.host, Some(natter_addr), CONNECT_TIMEOUT).await {
++                        Ok(s) => s,
++                        Err(err) => {
++                            log::warn!("Natter punch signaling on {natter_addr} failed, falling back: {err}");
++                            connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++                        }
 +                    }
-+                }
-+            } else {
-+                connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++                } else {
++                    connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++                };
++                let local_addr = socket.local_addr();
++                // key important here for punch hole to tell my gateway incoming peer is safe.
++                // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
++                // `local_addr` itself is shared, not exclusive - every socket here binds it with the
++                // reuse flags `new_socket` sets.
++                allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
++                socket
 +            };
++            let mut msg_out = Message::new();
++            msg_out.set_punch_hole_sent(msg_punch);
++            let bytes = msg_out.write_to_bytes()?;
++            socket.send_raw(bytes).await?;
              let local_addr = socket.local_addr();
-             // key important here for punch hole to tell my gateway incoming peer is safe.
-             // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
+-            // key important here for punch hole to tell my gateway incoming peer is safe.
+-            // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
+-            // `local_addr` itself is shared, not exclusive - every socket here binds it with the
+-            // reuse flags `new_socket` sets.
+-            allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
+-            socket
++            // The listener inside takes this address over, so the mediator's socket goes first.
++            drop(socket);
++            local_addr
+         };
+-        let mut msg_out = Message::new();
+-        msg_out.set_punch_hole_sent(msg_punch);
+-        let bytes = msg_out.write_to_bytes()?;
+-        socket.send_raw(bytes).await?;
+-        let local_addr = socket.local_addr();
+-        // The listener inside takes this address over, so the mediator's socket goes first.
+-        drop(socket);
+         // The reply went out above: declined is the listen alone, so the controller's TCP attempt
+         // meets nothing and its v6 one goes on.
+         let Some(slot) = slot_tcp else {
