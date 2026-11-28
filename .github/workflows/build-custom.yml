@@ -64,7 +64,7 @@ jobs:
           EOF
 
       - name: Verify IP4P patch
-        run: git apply .github/patches/ip4p.diff
+        run: git apply .github/patches/ip4p.diff && git apply .github/patches/natter-punch.diff
 
   generate-bridge:
     needs: [verify-patch]
@@ -138,7 +138,7 @@ jobs:
 
       - name: Apply IP4P patch
         shell: bash
-        run: git apply .github/patches/ip4p.diff
+        run: git apply .github/patches/ip4p.diff && git apply .github/patches/natter-punch.diff
 
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -331,7 +331,7 @@ jobs:
 
       - name: Apply IP4P patch
         shell: bash
-        run: git apply .github/patches/ip4p.diff
+        run: git apply .github/patches/ip4p.diff && git apply .github/patches/natter-punch.diff
 
       - name: Install flutter
         uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
@@ -524,7 +524,7 @@ jobs:
 
       - name: Apply IP4P patch
         shell: bash
-        run: git apply .github/patches/ip4p.diff
+        run: git apply .github/patches/ip4p.diff && git apply .github/patches/natter-punch.diff
 
       - name: Set Swap Space
         uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0

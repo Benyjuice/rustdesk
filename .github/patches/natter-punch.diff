@@ -1,0 +1,342 @@
+diff --git a/flutter/lib/consts.dart b/flutter/lib/consts.dart
+index d81b904..c1f7886 100644
+--- a/flutter/lib/consts.dart
++++ b/flutter/lib/consts.dart
+@@ -178,6 +178,7 @@ const String kOptionStopService = "stop-service";
+ const String kOptionDirectxCapture = "enable-directx-capture";
+ const String kOptionAllowRemoteCmModification = "allow-remote-cm-modification";
+ const String kOptionEnableTcpPunch = "enable-tcp-punch";
++const String kOptionEnableNatterPunch = "enable-natter-punch";
+ const String kOptionEnableUdpPunch = "enable-udp-punch";
+ const String kOptionEnableIpv6Punch = "enable-ipv6-punch";
+ const String kOptionAllowSyncClipboardBetweenSessions =
+diff --git a/flutter/lib/desktop/pages/desktop_setting_page.dart b/flutter/lib/desktop/pages/desktop_setting_page.dart
+index 07b9821..e2b062c 100644
+--- a/flutter/lib/desktop/pages/desktop_setting_page.dart
++++ b/flutter/lib/desktop/pages/desktop_setting_page.dart
+@@ -620,6 +620,12 @@ class _GeneralState extends State<_General> {
+           kOptionEnableTcpPunch,
+           isServer: false,
+         ),
++        _OptionCheckBox(
++          context,
++          'Enable Natter hole punching',
++          kOptionEnableNatterPunch,
++          isServer: true,
++        ),
+         _OptionCheckBox(
+           context,
+           'Enable UDP hole punching',
+diff --git a/flutter/lib/mobile/pages/settings_page.dart b/flutter/lib/mobile/pages/settings_page.dart
+index 7fb7810..9131584 100644
+--- a/flutter/lib/mobile/pages/settings_page.dart
++++ b/flutter/lib/mobile/pages/settings_page.dart
+@@ -100,6 +100,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+   var _hideWebSocket = false;
+   var _enableTrustedDevices = false;
+   var _enableTcpPunch = false;
++  var _enableNatterPunch = false;
+   var _enableUdpPunch = false;
+   var _allowInsecureTlsFallback = false;
+   var _disableUdp = false;
+@@ -146,6 +147,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+             isWeb;
+     _enableTrustedDevices = mainGetBoolOptionSync(kOptionEnableTrustedDevices);
+     _enableTcpPunch = mainGetLocalBoolOptionSync(kOptionEnableTcpPunch);
++    _enableNatterPunch = mainGetBoolOptionSync(kOptionEnableNatterPunch);
+     _enableUdpPunch = mainGetLocalBoolOptionSync(kOptionEnableUdpPunch);
+     _enableIpv6Punch = mainGetLocalBoolOptionSync(kOptionEnableIpv6Punch);
+     _enableWebrtc = mainGetLocalBoolOptionSync(kOptionEnableWebrtc);
+@@ -852,6 +854,21 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
+                       });
+                     },
+             ),
++          if (!incomingOnly)
++            SettingsTile.switchTile(
++              title: Text(translate('Enable Natter hole punching')),
++              initialValue: _enableNatterPunch,
++              onToggle: isOptionFixed(kOptionEnableNatterPunch)
++                  ? null
++                  : (v) async {
++                      await mainSetBoolOption(kOptionEnableNatterPunch, v);
++                      final newValue =
++                          mainGetBoolOptionSync(kOptionEnableNatterPunch);
++                      setState(() {
++                        _enableNatterPunch = newValue;
++                      });
++                    },
++            ),
+           if (!incomingOnly)
+             SettingsTile.switchTile(
+               title: Text(translate('Enable UDP hole punching')),
+diff --git a/libs/base/src/config/keys.rs b/libs/base/src/config/keys.rs
+index a0ea1aa..14ef29f 100644
+--- a/libs/base/src/config/keys.rs
++++ b/libs/base/src/config/keys.rs
+@@ -131,6 +131,7 @@ pub const OPTION_ALLOW_COMMAND_LINE_SETTINGS_WHEN_SETTINGS_DISABLED: &str =
+ 
+ // Connection punch-through / port-forward options
+ pub const OPTION_ENABLE_TCP_PUNCH: &str = "enable-tcp-punch";
++pub const OPTION_ENABLE_NATTER_PUNCH: &str = "enable-natter-punch";
+ pub const OPTION_ENABLE_UDP_PUNCH: &str = "enable-udp-punch";
+ pub const OPTION_ENABLE_IPV6_PUNCH: &str = "enable-ipv6-punch";
+ pub const OPTION_ENABLE_PORT_FORWARD_MUX: &str = "enable-port-forward-mux";
+@@ -315,6 +316,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
+     OPTION_API_SERVER,
+     OPTION_KEY,
+     OPTION_ALLOW_WEBSOCKET,
++    OPTION_ENABLE_NATTER_PUNCH,
+     OPTION_WEBSOCKET_PORT,
+     OPTION_PRESET_ADDRESS_BOOK_NAME,
+     OPTION_PRESET_ADDRESS_BOOK_TAG,
+diff --git a/src/client.rs b/src/client.rs
+index ea71ca4..5c82f2f 100644
+--- a/src/client.rs
++++ b/src/client.rs
+@@ -362,6 +362,7 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
+ /// relay fallback already covers a round that ends up with no usable direct transport.
+ fn tcp_punch_allowed() -> bool {
+     crate::get_tcp_punch_enabled()
++        || crate::get_natter_punch_enabled()
+         || !(crate::get_udp_punch_enabled()
+             || crate::get_ipv6_punch_enabled()
+             || crate::get_webrtc_enabled())
+@@ -1448,7 +1449,11 @@ impl Client {
+                             connect_timeout = punch_time_used * 6;
+                         }
+                     } else if my_nat_type == NatType::SYMMETRIC as i32 {
+-                        connect_timeout = MIN;
++                        connect_timeout = if crate::get_natter_punch_enabled() {
++                            3000
++                        } else {
++                            MIN
++                        };
+                     }
+                 }
+                 if connect_timeout == 0 {
+diff --git a/src/common.rs b/src/common.rs
+index 12916ab..a0da8fd 100644
+--- a/src/common.rs
++++ b/src/common.rs
+@@ -1340,6 +1340,13 @@ pub fn get_tcp_punch_enabled() -> bool {
+     )
+ }
+ 
++pub fn get_natter_punch_enabled() -> bool {
++    config::option2bool(
++        keys::OPTION_ENABLE_NATTER_PUNCH,
++        &Config::get_option(keys::OPTION_ENABLE_NATTER_PUNCH),
++    )
++}
++
+ pub fn get_udp_punch_enabled() -> bool {
+     config::option2bool(
+         keys::OPTION_ENABLE_UDP_PUNCH,
+diff --git a/src/lang/cn.rs b/src/lang/cn.rs
+index 445766d..d3190f5 100644
+--- a/src/lang/cn.rs
++++ b/src/lang/cn.rs
+@@ -769,6 +769,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
+         ("port-forward-mux-tip", "同一条端口转发规则上的所有连接共用一条到对方的连接，而不是每条连接都重新连接并登录一次。"),
+         ("Enable WebRTC P2P connection", "启用 WebRTC P2P 连接"),
+         ("Enable TCP hole punching", "启用 TCP 打洞"),
++        ("Enable Natter hole punching", "启用 Natter 打洞"),
+         ("The screen sharing request was declined on the remote device", "远程设备上的用户拒绝了屏幕共享请求"),
+         ("The screen sharing request timed out on the remote device", "远程设备上的屏幕共享请求超时了"),
+         ("RustDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that RustDesk can use it", "RustDesk 无法访问远程设备的桌面会话，请确认桌面会话已启动并且 RustDesk 可以使用它"),
+diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
+index df9817a..da61fa5 100644
+--- a/src/rendezvous_mediator.rs
++++ b/src/rendezvous_mediator.rs
+@@ -41,6 +41,141 @@ type Message = RendezvousMessage;
+ 
+ const FAST_RETRY_TIMEOUT: u64 = 3_000;
+ 
++/// Natter-style persistent TCP hole keeper.
++/// Reuses the RustDesk ID server (hbbs) for both STUN source-port observation
++/// and TCP keep-alive so no external STUN/keep-alive servers are required.
++mod natter_punch {
++    use super::*;
++    use std::sync::OnceLock;
++
++    struct NatterState {
++        local_addr: RwLock<Option<SocketAddr>>,
++        running: AtomicBool,
++    }
++
++    fn state() -> &'static NatterState {
++        static STATE: OnceLock<NatterState> = OnceLock::new();
++        STATE.get_or_init(|| NatterState {
++            local_addr: RwLock::new(None),
++            running: AtomicBool::new(false),
++        })
++    }
++
++    pub fn current_local_addr() -> Option<SocketAddr> {
++        *state().local_addr.read().unwrap()
++    }
++
++    pub async fn ensure_started(host: &str) -> Option<SocketAddr> {
++        if !crate::get_natter_punch_enabled() {
++            return None;
++        }
++        if state().running.load(Ordering::SeqCst) {
++            if let Some(addr) = current_local_addr() {
++                return Some(addr);
++            }
++        }
++        if state()
++            .running
++            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
++            .is_err()
++        {
++            return current_local_addr();
++        }
++
++        let host_owned = host.to_owned();
++        let initial_stream = match connect_tcp(host_owned.as_str(), CONNECT_TIMEOUT).await {
++            Ok(s) => s,
++            Err(err) => {
++                log::warn!("Natter punch failed to open keep-alive to {host_owned}: {err}");
++                state().running.store(false, Ordering::SeqCst);
++                return None;
++            }
++        };
++        let local_addr = initial_stream.local_addr();
++        *state().local_addr.write().unwrap() = Some(local_addr);
++        log::info!("Natter punch started on {local_addr} via ID server {host_owned}");
++
++        tokio::spawn(async move {
++            let mut cur_local = local_addr;
++            let mut stream_opt = Some(initial_stream);
++            let mut fail_count: u32 = 0;
++
++            while crate::get_natter_punch_enabled() {
++                if let Some(mut stream) = stream_opt.take() {
++                    loop {
++                        if !crate::get_natter_punch_enabled() {
++                            break;
++                        }
++                        match hbb_common::timeout(15_000, stream.next()).await {
++                            Err(_) => {
++                                // Still alive after 15s; keep holding the mapping open.
++                                continue;
++                            }
++                            Ok(Some(Ok(_))) => continue,
++                            Ok(_) => {
++                                // Peer closed idle TCP connection; reconnect on same local port.
++                                break;
++                            }
++                        }
++                    }
++                }
++
++                if !crate::get_natter_punch_enabled() {
++                    break;
++                }
++
++                let target = Config::get_rendezvous_server();
++                let reconnect_host = if target.is_empty() {
++                    host_owned.clone()
++                } else {
++                    target
++                };
++
++                sleep(1.0).await;
++                match socket_client::connect_tcp_local(
++                    reconnect_host.as_str(),
++                    Some(cur_local),
++                    CONNECT_TIMEOUT,
++                )
++                .await
++                {
++                    Ok(s) => {
++                        fail_count = 0;
++                        stream_opt = Some(s);
++                    }
++                    Err(err) => {
++                        fail_count += 1;
++                        log::debug!(
++                            "Natter keep-alive reconnect on {cur_local} failed ({fail_count}): {err}"
++                        );
++                        if fail_count >= 3 {
++                            match connect_tcp(reconnect_host.as_str(), CONNECT_TIMEOUT).await {
++                                Ok(s) => {
++                                    cur_local = s.local_addr();
++                                    *state().local_addr.write().unwrap() = Some(cur_local);
++                                    log::info!("Natter punch rebound to {cur_local}");
++                                    fail_count = 0;
++                                    stream_opt = Some(s);
++                                }
++                                Err(e) => {
++                                    log::debug!("Natter keep-alive rebind failed: {e}");
++                                    sleep(5.0).await;
++                                }
++                            }
++                        }
++                    }
++                }
++            }
++
++            *state().local_addr.write().unwrap() = None;
++            state().running.store(false, Ordering::SeqCst);
++            log::info!("Natter punch keeper stopped");
++        });
++
++        Some(local_addr)
++    }
++}
++
+ fn connection_meta(
+     control_permissions: Option<ControlPermissions>,
+     controlled_context: Option<ControlledContext>,
+@@ -1140,8 +1275,10 @@ impl RendezvousMediator {
+         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
+         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
+         // or it could be the last and leave the punch the peer counts on with none.
+-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
+-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
++        let natter_enabled = crate::get_natter_punch_enabled();
++        let relay_v4 = (!natter_enabled
++            && (ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
++                || Config::get_nat_type() == NatType::SYMMETRIC as i32))
+             || relay
+             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
+         let punch_udp = !relay_v4 && ph.udp_port > 0;
+@@ -1184,7 +1321,11 @@ impl RendezvousMediator {
+                 .await;
+         }
+         use hbb_common::protobuf::Enum;
+-        let nat_type = NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT);
++        let nat_type = if natter_enabled {
++            NatType::ASYMMETRIC
++        } else {
++            NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT)
++        };
+         let msg_punch = PunchHoleSent {
+             socket_addr: ph.socket_addr,
+             id: Config::get_id(),
+@@ -1217,7 +1358,22 @@ impl RendezvousMediator {
+         }
+         log::debug!("Punch tcp hole to {:?}", peer_addr);
+         let mut socket = {
+-            let socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
++            let natter_local = if natter_enabled {
++                natter_punch::ensure_started(&self.host).await
++            } else {
++                None
++            };
++            let socket = if let Some(natter_addr) = natter_local {
++                match socket_client::connect_tcp_local(&*self.host, Some(natter_addr), CONNECT_TIMEOUT).await {
++                    Ok(s) => s,
++                    Err(err) => {
++                        log::warn!("Natter punch signaling on {natter_addr} failed, falling back: {err}");
++                        connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++                    }
++                }
++            } else {
++                connect_tcp(&*self.host, CONNECT_TIMEOUT).await?
++            };
+             let local_addr = socket.local_addr();
+             // key important here for punch hole to tell my gateway incoming peer is safe.
+             // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
