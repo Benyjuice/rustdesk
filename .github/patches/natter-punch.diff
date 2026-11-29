@@ -145,7 +145,7 @@ index 445766d..d3190f5 100644
          ("The screen sharing request timed out on the remote device", "远程设备上的屏幕共享请求超时了"),
          ("RustDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that RustDesk can use it", "RustDesk 无法访问远程设备的桌面会话，请确认桌面会话已启动并且 RustDesk 可以使用它"),
 diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
-index df9817a..51720df 100644
+index df9817a..28ec4d8 100644
 --- a/src/rendezvous_mediator.rs
 +++ b/src/rendezvous_mediator.rs
 @@ -41,6 +41,392 @@ type Message = RendezvousMessage;
@@ -580,7 +580,7 @@ index df9817a..51720df 100644
          let msg_punch = PunchHoleSent {
              socket_addr: ph.socket_addr,
              id: Config::get_id(),
-@@ -1216,23 +1614,46 @@ impl RendezvousMediator {
+@@ -1216,23 +1614,50 @@ impl RendezvousMediator {
              return Ok(());
          }
          log::debug!("Punch tcp hole to {:?}", peer_addr);
@@ -614,7 +614,11 @@ index df9817a..51720df 100644
 +                // Awaited rather than spawned so the mapping exists before `PunchHoleSent` goes out;
 +                // `local_addr` itself is shared, not exclusive - every socket here binds it with the
 +                // reuse flags `new_socket` sets.
-+                allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
++                if natter_enabled && peer_addr.is_ipv4() && local_addr.is_ipv4() {
++                    hbb_common::tcp::low_ttl_tcp_warmup(peer_addr, local_addr, 4, 30).await;
++                } else {
++                    allow_err!(socket_client::connect_tcp_local(peer_addr, Some(local_addr), 30).await);
++                }
 +                socket
 +            };
 +            let mut msg_out = Message::new();
@@ -642,3 +646,47 @@ index df9817a..51720df 100644
          // The reply went out above: declined is the listen alone, so the controller's TCP attempt
          // meets nothing and its v6 one goes on.
          let Some(slot) = slot_tcp else {
+diff --git a/libs/hbb_common/src/tcp.rs b/libs/hbb_common/src/tcp.rs
+index 25ed666..a2792a2 100644
+--- a/libs/hbb_common/src/tcp.rs
++++ b/libs/hbb_common/src/tcp.rs
+@@ -263,6 +263,39 @@ impl FramedStream {
+ 
+ const DEFAULT_BACKLOG: u32 = 128;
+ 
++/// Send a low-TTL TCP SYN from `local_addr` toward `peer_addr` to open local NAT /
++/// firewall state without reaching the remote peer's firewall (avoiding premature RST/blacklist).
++pub async fn low_ttl_tcp_warmup(
++    peer_addr: SocketAddr,
++    local_addr: SocketAddr,
++    ttl: u32,
++    ms_timeout: u64,
++) {
++    if !peer_addr.is_ipv4() || !local_addr.is_ipv4() {
++        return;
++    }
++    let Ok(mut socket) = new_socket(local_addr, true) else {
++        return;
++    };
++    #[cfg(unix)]
++    {
++        use std::os::unix::io::{FromRawFd, IntoRawFd};
++        let raw_fd = socket.into_raw_fd();
++        let sock2 = unsafe { socket2::Socket::from_raw_fd(raw_fd) };
++        sock2.set_ttl(ttl).ok();
++        socket = unsafe { TcpSocket::from_raw_fd(sock2.into_raw_fd()) };
++    }
++    #[cfg(windows)]
++    {
++        use std::os::windows::prelude::{FromRawSocket, IntoRawSocket};
++        let raw_socket = socket.into_raw_socket();
++        let sock2 = unsafe { socket2::Socket::from_raw_socket(raw_socket) };
++        sock2.set_ttl(ttl).ok();
++        socket = unsafe { TcpSocket::from_raw_socket(sock2.into_raw_socket()) };
++    }
++    let _ = super::timeout(ms_timeout, socket.connect(peer_addr)).await;
++}
++
+ pub async fn new_listener<T: ToSocketAddrs>(addr: T, reuse: bool) -> ResultType<TcpListener> {
+     if !reuse {
+         Ok(TcpListener::bind(addr).await?)
