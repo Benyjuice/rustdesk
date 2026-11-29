@@ -145,10 +145,10 @@ index 445766d..d3190f5 100644
          ("The screen sharing request timed out on the remote device", "远程设备上的屏幕共享请求超时了"),
          ("RustDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that RustDesk can use it", "RustDesk 无法访问远程设备的桌面会话，请确认桌面会话已启动并且 RustDesk 可以使用它"),
 diff --git a/src/rendezvous_mediator.rs b/src/rendezvous_mediator.rs
-index df9817a..b85fc11 100644
+index df9817a..51720df 100644
 --- a/src/rendezvous_mediator.rs
 +++ b/src/rendezvous_mediator.rs
-@@ -41,6 +41,388 @@ type Message = RendezvousMessage;
+@@ -41,6 +41,392 @@ type Message = RendezvousMessage;
  
  const FAST_RETRY_TIMEOUT: u64 = 3_000;
  
@@ -173,8 +173,12 @@ index df9817a..b85fc11 100644
 +        Some(rest[..end].trim())
 +    }
 +
-+    async fn discover_upnp_gateway() -> Option<UpnpGateway> {
-+        let sock = hbb_common::tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
++    async fn discover_upnp_gateway(local_ip: std::net::IpAddr) -> Option<UpnpGateway> {
++        let bind_addr = SocketAddr::new(local_ip, 0);
++        let sock = match hbb_common::tokio::net::UdpSocket::bind(bind_addr).await {
++            Ok(s) => s,
++            Err(_) => hbb_common::tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?,
++        };
 +        let targets = [
 +            "urn:schemas-upnp-org:device:InternetGatewayDevice:1",
 +            "urn:schemas-upnp-org:device:InternetGatewayDevice:2",
@@ -448,12 +452,12 @@ index df9817a..b85fc11 100644
 +            let mut stream_opt = Some((initial_stream, initial_host));
 +            let mut fail_count: u32 = 0;
 +
-+            let mut upnp_gw = discover_upnp_gateway().await;
++            let mut upnp_gw = discover_upnp_gateway(cur_local.ip()).await;
 +            let mut upnp_last_renew = Instant::now();
 +            if let Some(ref gw) = upnp_gw {
 +                upnp_add_port_mapping(gw, cur_local).await;
 +            } else {
-+                log::debug!("Natter UPnP gateway not found");
++                log::debug!("Natter UPnP gateway not found on {}", cur_local.ip());
 +            }
 +
 +            let mut drain_buf = [0u8; 512];
@@ -468,7 +472,7 @@ index df9817a..b85fc11 100644
 +                        }
 +                        if upnp_last_renew.elapsed() >= Duration::from_secs(1200) {
 +                            if upnp_gw.is_none() {
-+                                upnp_gw = discover_upnp_gateway().await;
++                                upnp_gw = discover_upnp_gateway(cur_local.ip()).await;
 +                            }
 +                            if let Some(ref gw) = upnp_gw {
 +                                upnp_add_port_mapping(gw, cur_local).await;
@@ -537,7 +541,20 @@ index df9817a..b85fc11 100644
  fn connection_meta(
      control_permissions: Option<ControlPermissions>,
      controlled_context: Option<ControlledContext>,
-@@ -1140,8 +1522,10 @@ impl RendezvousMediator {
+@@ -693,6 +1079,12 @@ impl RendezvousMediator {
+ 
+     pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
+         log::info!("start rendezvous mediator of {}", host);
++        if crate::get_natter_punch_enabled() {
++            let natter_host = host.clone();
++            tokio::spawn(async move {
++                natter_punch::ensure_started(&natter_host).await;
++            });
++        }
+         //If the investment agent type is http or https, then tcp forwarding is enabled.
+         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
+             || Config::is_proxy()
+@@ -1140,8 +1532,10 @@ impl RendezvousMediator {
          // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
          // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
          // or it could be the last and leave the punch the peer counts on with none.
@@ -550,7 +567,7 @@ index df9817a..b85fc11 100644
              || relay
              || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
          let punch_udp = !relay_v4 && ph.udp_port > 0;
-@@ -1184,7 +1568,11 @@ impl RendezvousMediator {
+@@ -1184,7 +1578,11 @@ impl RendezvousMediator {
                  .await;
          }
          use hbb_common::protobuf::Enum;
@@ -563,7 +580,7 @@ index df9817a..b85fc11 100644
          let msg_punch = PunchHoleSent {
              socket_addr: ph.socket_addr,
              id: Config::get_id(),
-@@ -1216,23 +1604,46 @@ impl RendezvousMediator {
+@@ -1216,23 +1614,46 @@ impl RendezvousMediator {
              return Ok(());
          }
          log::debug!("Punch tcp hole to {:?}", peer_addr);
